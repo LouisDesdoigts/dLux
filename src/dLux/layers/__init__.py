@@ -52,6 +52,7 @@ from .propagators import (
     FFT as FFT,
     ShiftedMFT as ShiftedMFT,
     FarFieldFresnel as FarFieldFresnel,
+    AngularSpectrum as AngularSpectrum,
 )
 from .apertures import (
     CircularAperture as CircularAperture,

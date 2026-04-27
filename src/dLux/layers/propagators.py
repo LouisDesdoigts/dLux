@@ -7,7 +7,7 @@ from .optical_layers import OpticalLayer
 from ..wavefronts import Wavefront
 
 
-__all__ = ["MFT", "FFT", "ShiftedMFT", "FarFieldFresnel"]
+__all__ = ["MFT", "FFT", "ShiftedMFT", "FarFieldFresnel", "AngularSpectrum"]
 
 
 class Propagator(OpticalLayer):
@@ -338,4 +338,150 @@ class FarFieldFresnel(ShiftedMFT):
             self.focal_shift,
             self.shift,
             self.pixel,
+        )
+
+
+class AngularSpectrum(OpticalLayer):
+    """
+    Propagates a `Wavefront` using the exact angular spectrum method (ASM).
+
+    Unlike `FFT` and `MFT`, which model lens-based Fourier transforms between
+    pupil and focal planes, `AngularSpectrum` performs free-space propagation
+    over a physical distance `z` without the paraxial/Fresnel approximation.
+    Supports band-limiting (Matsushima & Shimobaba 2009), off-axis
+    propagation, output-plane shifting, and CZT-based resampling.
+
+    Attributes
+    ----------
+    z : float, meters
+        The propagation distance. Negative values propagate backward.
+    n : float
+        The refractive index of the medium.
+    pad_width : int
+        Zero-padding per side in pixels.
+    bandlimit : bool
+        Whether to apply the band-limiting filter to suppress aliasing.
+    remove_evanescent : bool
+        If True, clamp evanescent waves to zero.
+    kykx : Array
+        Off-axis wave vector `[ky, kx]` in cycles/meter.
+    shift_yx : Array
+        Output-plane shift `[y, x]` in meters.
+    output_dx : float, meters/pixel
+        Output pixel scale. Activates CZT resampling when `use_czt=True`.
+    output_npixels : int
+        Output size in pixels (square). Defaults to the input size.
+    use_czt : bool
+        Whether to use CZT resampling when `output_dx` or `output_npixels` is
+        specified.
+    """
+
+    z: float
+    n: float
+    pad_width: int
+    bandlimit: bool
+    remove_evanescent: bool
+    kykx: Array
+    shift_yx: Array
+    output_dx: float
+    output_npixels: int
+    use_czt: bool
+
+    def __init__(
+        self: AngularSpectrum,
+        z: float,
+        n: float = 1.0,
+        pad_width: int = 0,
+        bandlimit: bool = True,
+        remove_evanescent: bool = False,
+        kykx: Array = None,
+        shift_yx: Array = None,
+        output_dx: float = None,
+        output_npixels: int = None,
+        use_czt: bool = True,
+    ):
+        """
+        Parameters
+        ----------
+        z : float, meters
+            The propagation distance. Negative values propagate backward.
+        n : float = 1.0
+            The refractive index of the medium.
+        pad_width : int = 0
+            Zero-padding per side in pixels.
+        bandlimit : bool = True
+            Whether to apply the band-limiting filter.
+        remove_evanescent : bool = False
+            If True, clamp evanescent waves to zero.
+        kykx : Array = None
+            Off-axis wave vector `[ky, kx]` in cycles/meter.
+        shift_yx : Array = None
+            Output-plane shift `[y, x]` in meters.
+        output_dx : float = None, meters/pixel
+            Output pixel scale. Activates CZT resampling when `use_czt=True`.
+        output_npixels : int = None
+            Output size in pixels (square). Defaults to the input size.
+        use_czt : bool = True
+            Whether to use CZT resampling when `output_dx` or `output_npixels`
+            is specified.
+        """
+        super().__init__()
+        self.z = float(z)
+        self.n = float(n)
+        self.pad_width = int(pad_width)
+        if self.pad_width < 0:
+            raise ValueError(
+                f"pad_width must be non-negative, got {self.pad_width}."
+            )
+
+        self.bandlimit = bool(bandlimit)
+        self.remove_evanescent = bool(remove_evanescent)
+
+        if kykx is not None:
+            kykx = np.asarray(kykx, dtype=float)
+            if kykx.shape != (2,):
+                raise ValueError(
+                    f"kykx must have shape (2,), got {kykx.shape}."
+                )
+        self.kykx = kykx
+
+        if shift_yx is not None:
+            shift_yx = np.asarray(shift_yx, dtype=float)
+            if shift_yx.shape != (2,):
+                raise ValueError(
+                    f"shift_yx must have shape (2,), got {shift_yx.shape}."
+                )
+        self.shift_yx = shift_yx
+
+        self.output_dx = None if output_dx is None else float(output_dx)
+        self.output_npixels = (
+            None if output_npixels is None else int(output_npixels)
+        )
+        self.use_czt = bool(use_czt)
+
+    def apply(self: AngularSpectrum, wavefront: Wavefront) -> Wavefront:
+        """
+        Applies the layer to the wavefront.
+
+        Parameters
+        ----------
+        wavefront : Wavefront
+            The wavefront to operate on.
+
+        Returns
+        -------
+        wavefront : Wavefront
+            The propagated wavefront.
+        """
+        return wavefront.propagate_asm(
+            z=self.z,
+            n=self.n,
+            pad_width=self.pad_width,
+            bandlimit=self.bandlimit,
+            remove_evanescent=self.remove_evanescent,
+            kykx=self.kykx,
+            shift_yx=self.shift_yx,
+            output_dx=self.output_dx,
+            output_npixels=self.output_npixels,
+            use_czt=self.use_czt,
         )

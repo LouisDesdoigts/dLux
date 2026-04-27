@@ -109,6 +109,7 @@ from .layers.propagators import (
     FFT as FFT,
     ShiftedMFT as ShiftedMFT,
     FarFieldFresnel as FarFieldFresnel,
+    AngularSpectrum as AngularSpectrum,
 )
 from .layers.apertures import (
     CircularAperture as CircularAperture,

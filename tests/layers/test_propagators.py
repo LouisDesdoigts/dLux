@@ -7,6 +7,7 @@ from dLux.layers import (
     FFT,
     ShiftedMFT,
     FarFieldFresnel,
+    AngularSpectrum,
 )
 from dLux import Wavefront
 
@@ -80,3 +81,35 @@ def test_far_field_fresnel(
             pixel,
         )
     )
+
+
+def test_angular_spectrum():
+    asm_wf = Wavefront(npixels=64, diameter=40.0, wavelength=0.532)
+    dx = float(asm_wf.pixel_scale)
+
+    # Standard ASM propagation and band-limiting toggle
+    out_bl = AngularSpectrum(z=100.0, pad_width=32, bandlimit=True).apply(
+        asm_wf
+    )
+    out_nobl = AngularSpectrum(z=100.0, pad_width=32, bandlimit=False).apply(
+        asm_wf
+    )
+    assert isinstance(out_bl, Wavefront)
+    assert out_bl.plane == "Intermediate"
+    assert out_bl.npixels == 64
+    assert not np.allclose(out_bl.amplitude, out_nobl.amplitude)
+
+    # CZT resampling
+    czt_out = AngularSpectrum(
+        z=100.0, pad_width=32, output_dx=dx / 2, output_npixels=32
+    ).apply(asm_wf)
+    assert czt_out.npixels == 32
+    assert np.allclose(czt_out.pixel_scale, dx / 2, atol=1e-6)
+
+    # Validation checks
+    with pytest.raises(ValueError):
+        AngularSpectrum(z=100.0, pad_width=-1)
+    with pytest.raises(ValueError):
+        AngularSpectrum(z=100.0, kykx=[1.0])
+    with pytest.raises(ValueError):
+        AngularSpectrum(z=100.0, shift_yx=[1.0])
