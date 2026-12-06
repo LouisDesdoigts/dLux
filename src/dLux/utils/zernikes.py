@@ -1,11 +1,13 @@
 from __future__ import annotations
 import jax.numpy as np
-from jax import lax, Array
+from jax import lax, vmap, Array
 import dLux.utils as dlu
+import equinox as eqx
 
 __all__ = [
     "zernike_name",
     "noll_indices",
+    "radial_orders_to_indices",
     "zernike_factors",
     "eval_radial",
     "eval_azimuthal",
@@ -63,6 +65,18 @@ zernike_names = {
     35: "Heptafoil X",
     36: "Heptafoil Y",
 }
+
+
+def radial_orders_to_indices(radial_orders: list[int]) -> list[int]:
+    """Convert radial Zernike orders to their complete Noll index sequence."""
+    indices = []
+    for order in radial_orders:
+        order = int(order)
+        if order < 0:
+            raise ValueError("radial_orders must contain non-negative integers.")
+        first = order * (order + 1) // 2 + 1
+        indices.extend(range(first, first + order + 1))
+    return indices
 
 
 def zernike_name(j: int) -> str:
@@ -128,14 +142,15 @@ def zernike_factors(j: int) -> tuple[Array]:
 
     # Calculate c
     sign = lax.pow(-1.0, k)
-    _fact_1 = dlu.factorial(np.abs(n - k))
-    _fact_2 = dlu.factorial(k)
-    _fact_3 = dlu.factorial(((n + m) // 2) - k)
-    _fact_4 = dlu.factorial(((n - m) // 2) - k)
+    _fact_1 = vmap(dlu.factorial)(np.abs(n - k))
+    _fact_2 = vmap(dlu.factorial)(k)
+    _fact_3 = vmap(dlu.factorial)(((n + m) // 2) - k)
+    _fact_4 = vmap(dlu.factorial)(((n - m) // 2) - k)
     c = sign * _fact_1 / _fact_2 / _fact_3 / _fact_4
     return c, k
 
 
+@eqx.filter_jit
 def eval_radial(rho: Array, n: int, c: Array, k: Array) -> Array:
     """
     Calculates the radial component of the Zernike polynomial.
@@ -160,6 +175,7 @@ def eval_radial(rho: Array, n: int, c: Array, k: Array) -> Array:
     return (c * rads).sum(axis=2)
 
 
+@eqx.filter_jit
 def eval_azimuthal(theta: Array, n: int, m: int) -> Array:
     """
     Calculates the azimuthal component of the Zernike polynomial.
@@ -239,7 +255,12 @@ def zernike(j: int, coordinates: Array, diameter: float = 2) -> Array:
 
 
 def zernike_fast(
-    n: int, m: int, c: Array, k: Array, coordinates: Array
+    n: int,
+    m: int,
+    c: Array,
+    k: Array,
+    coordinates: Array,
+    diameter: float = 2,
 ) -> Array:
     """
     Calculates the Zernike polynomial using the pre-calculated c and k parameters, such
@@ -257,12 +278,15 @@ def zernike_fast(
         The powers of the Zernike polynomial.
     coordinates : Array
         The Cartesian coordinates to calculate the Zernike polynomial upon.
+    diameter : float = 2
+        The diameter of the aperture to calculate the Zernike polynomial upon.
 
     Returns
     -------
     zernike : Array
         The Zernike polynomial.
     """
+    coordinates = scale_coords(coordinates, diameter / 2)
     polar_coordinates = dlu.cart2polar(coordinates)
     rho = polar_coordinates[0]
     theta = polar_coordinates[1]
@@ -270,9 +294,7 @@ def zernike_fast(
     return aperture * eval_radial(rho, n, c, k) * eval_azimuthal(theta, n, m)
 
 
-def zernike_basis(
-    js: list[int], coordinates: Array, diameter: float = 2
-) -> Array:
+def zernike_basis(js: list[int], coordinates: Array, diameter: float = 2) -> Array:
     """
     Calculates the Zernike polynomial basis. Note that this function is not-jittable.
 
@@ -293,9 +315,7 @@ def zernike_basis(
     return np.array([zernike(j, coordinates, diameter) for j in js])
 
 
-def polike(
-    nsides: int, j: int, coordinates: Array, diameter: float = 2
-) -> Array:
+def polike(nsides: int, j: int, coordinates: Array, diameter: float = 2) -> Array:
     """
     Calculates the Zernike polynomial on an n-sided aperture. Note that this function
     is not-jittable as is has dynamic array shapes. To use this function in a jittable
@@ -330,7 +350,13 @@ def polike(
 
 
 def polike_fast(
-    nsides: int, n: int, m: int, c: Array, k: Array, coordinates: Array
+    nsides: int,
+    n: int,
+    m: int,
+    c: Array,
+    k: Array,
+    coordinates: Array,
+    diameter: float = 2,
 ) -> Array:
     """
     Calculates the Zernike polynomial on an n-sided aperture using the pre-calculated
@@ -350,6 +376,8 @@ def polike_fast(
         The powers of the Zernike polynomial.
     coordinates : Array
         The Cartesian coordinates to calculate the Zernike polynomial upon.
+    diameter : float = 2
+        The diameter of the aperture to calculate the polygonal polynomial upon.
 
     Returns
     -------
@@ -358,6 +386,7 @@ def polike_fast(
     """
     if nsides < 3:
         raise ValueError(f"nsides must be >= 3, not {nsides}.")
+    coordinates = scale_coords(coordinates, diameter / 2)
     alpha = np.pi / nsides
     phi = dlu.cart2polar(coordinates)[1] + alpha
     wedge = np.floor((phi + alpha) / (2.0 * alpha))
@@ -366,9 +395,7 @@ def polike_fast(
     return 1 / r_alpha * zernike_fast(n, m, c, k, coordinates / r_alpha)
 
 
-def polike_basis(
-    nsides: int, js: list[int], coordinates: Array, diameter: float = 2
-):
+def polike_basis(nsides: int, js: list[int], coordinates: Array, diameter: float = 2):
     """
     Calculates the Zernike polynomial basis on an n-sided aperture. Note that this
     function is not-jittable.

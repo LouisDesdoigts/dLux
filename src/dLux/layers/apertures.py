@@ -1,16 +1,15 @@
 from __future__ import annotations
 from abc import abstractmethod
 from typing import Any
-from equinox import filter
+import equinox as eqx
 from jax import Array, numpy as np
 import jax.tree as jtu
 import dLux.utils as dlu
 
 from ..wavefronts import Wavefront
-from ..transformations import CoordTransform
-from .optical_layers import OpticalLayer, BasisLayer
-from .aberrations import ZernikeBasis
-
+from ..coordinates import BaseCoordTransform
+from .optical_layers import OpticalLayer
+from ..polynomials import DynamicZernikeBasis
 
 __all__ = [
     "CircularAperture",
@@ -28,6 +27,9 @@ class ApertureLayer(OpticalLayer):
     """
     Base ApertureLayer class, instantiates the normalise attribute.
 
+    ??? abstract "UML"
+        ![UML](../assets/uml/ApertureLayer.png)
+
     Attributes
     ----------
     normalise : bool
@@ -36,7 +38,7 @@ class ApertureLayer(OpticalLayer):
 
     normalise: bool
 
-    def __init__(self: OpticalLayer, normalise: bool = False, **kwargs):
+    def __init__(self: ApertureLayer, normalise: bool = False, **kwargs):
         """
         Parameters
         ----------
@@ -47,10 +49,25 @@ class ApertureLayer(OpticalLayer):
         super().__init__(**kwargs)
 
     @abstractmethod
-    def transmission(self, coords, pixel_scale):  # pragma: no cover
+    def transmission(
+        self: ApertureLayer,
+        coords: Array,
+        pixel_scale: float,
+    ) -> Array:  # pragma: no cover
         """
-        Evaluates the aperture transmission on the given coords, applying the aperture
-        transformations to the coords.
+        Calculates the transmission of the aperture at the given coordinates.
+
+        Parameters
+        ----------
+        coords : Array
+            The coordinates to calculate the transmission on.
+        pixel_scale : float
+            The pixel scale of the coordinates.
+
+        Returns
+        -------
+        transmission : Array
+            The transmission of the aperture at the given coordinates.
         """
 
 
@@ -58,45 +75,63 @@ class BaseDynamicAperture(ApertureLayer):
     """
     An abstract base class that implements the coordinate transformation attribute.
 
+    ??? abstract "UML"
+        ![UML](../assets/uml/BaseDynamicAperture.png)
+
     Attributes
     ----------
-    transformation: CoordTransform
+    transformation: BaseCoordTransform
         The object that applies the coordinate transformations to the aperture.
     normalise : bool
         Whether to normalise the wavefront after passing through the aperture.
     """
 
-    transformation: CoordTransform
+    transformation: BaseCoordTransform
 
     def __init__(
-        self: ApertureLayer,
-        transformation: CoordTransform = None,
+        self: BaseDynamicAperture,
+        transformation: BaseCoordTransform = None,
         normalise: bool = False,
     ):
         """
         Parameters
         ----------
-        transformation: CoordTransform
+        transformation: BaseCoordTransform
             The object that applies the coordinate transformations to the aperture.
         normalise : bool = False
             Should the aperture normalise the wavefront after being applied.
         """
         super().__init__(normalise=normalise)
         if transformation is not None:
-            if not isinstance(transformation, CoordTransform):
+            if not isinstance(transformation, BaseCoordTransform):
+                actual_type = type(transformation).__name__
                 raise TypeError(
-                    "transformation must be a CoordTransform object. "
-                    "Use the CoordTransform class to create one."
+                    f"transformation must be a BaseCoordTransform instance, "
+                    f"got {actual_type}. Import with: "
+                    "from dLux.coordinates import BaseCoordTransform. "
+                    "Use a BaseCoordTransform-compatible type from this module."
                 )
         self.transformation = transformation
 
-    def __getattr__(self: ApertureLayer, key: str) -> Any:
+    def __init_subclass__(cls, **kwargs):
+        """Inherit docstrings from parent classes for transmission method."""
+        super().__init_subclass__(**kwargs)
+        dlu.helpers.inherit_docstrings(cls, ["transmission", "extent", "nsides"])
+
+    def __getattr__(self: BaseDynamicAperture, key: str) -> Any:
         """Raises transformation attributes to the ApertureLayer level."""
         if hasattr(self.transformation, key):
             return getattr(self.transformation, key)
-        raise AttributeError(f"{key} not in {self.__class__.__name__}")
+        own_attrs = [a for a in self.__dict__.keys() if not a.startswith("_")]
+        transform_attrs = []
+        if self.transformation is not None:
+            transform_attrs = [
+                a for a in self.transformation.__dict__.keys() if not a.startswith("_")
+            ]
+        valid_attrs = sorted(set(own_attrs + transform_attrs))
+        raise dlu.helpers.missing_attribute_error(self, key, valid_attrs)
 
-    def apply(self: ApertureLayer, wavefront: Wavefront) -> Wavefront:
+    def __call__(self: BaseDynamicAperture, wavefront: Wavefront) -> Wavefront:
         """
         Applies the layer to the wavefront.
 
@@ -111,9 +146,7 @@ class BaseDynamicAperture(ApertureLayer):
             The transformed wavefront.
         """
         # Apply aperture
-        wavefront *= self.transmission(
-            wavefront.coordinates, wavefront.pixel_scale
-        )
+        wavefront *= self.transmission(wavefront.coordinates(), wavefront.pixel_scale)
         if self.normalise:
             return wavefront.normalise()
         return wavefront
@@ -124,6 +157,9 @@ class DynamicAperture(BaseDynamicAperture):
     An abstract base class that implements the methods required to provide dynamic soft
     edges to the apertures, and the ability to occult the aperture.
 
+    ??? abstract "UML"
+        ![UML](../assets/uml/DynamicAperture.png)
+
     Attributes
     ----------
     occulting: bool
@@ -131,18 +167,22 @@ class DynamicAperture(BaseDynamicAperture):
         transmissive aperture, and True results in an occulting aperture.
     softness: float, pixels
         The approximate pixel width of the soft boundary applied to the aperture.
-    transformation: CoordTransform
+    transformation: BaseCoordTransform
         The object that applies the coordinate transformations to the aperture.
     normalise : bool
         Whether to normalise the wavefront after passing through the aperture.
+    extent : float, property
+        Derived property from aperture geometry parameters; maximum aperture extent.
+    nsides : int, property
+        Derived property from aperture geometry parameters; effective side count.
     """
 
     occulting: bool
     softness: float
 
     def __init__(
-        self: ApertureLayer,
-        transformation: CoordTransform = None,
+        self: DynamicAperture,
+        transformation: BaseCoordTransform = None,
         occulting: bool = False,
         softening: float = 1.0,
         normalise: bool = False,
@@ -150,7 +190,7 @@ class DynamicAperture(BaseDynamicAperture):
         """
         Parameters
         ----------
-        transformation: CoordTransform
+        transformation: BaseCoordTransform
             The object that applies the coordinate transformations to the aperture.
         occulting: bool = False
             Is the aperture occulting or transmissive. False results in a
@@ -165,13 +205,33 @@ class DynamicAperture(BaseDynamicAperture):
             normalise=normalise,
         )
         self.occulting = bool(occulting)
-        self.softness = float(softening)
+        self.softness = np.asarray(softening, float)
         if self.softness <= 0:
             raise ValueError("softening must be greater than 0.")
 
+    @property
     @abstractmethod  # pragma: no cover
-    def extent(self):
-        pass
+    def extent(self: DynamicAperture) -> float:
+        """
+        Returns the maximum extent of the aperture.
+
+        Returns
+        -------
+        extent : float
+            The maximum extent of the aperture.
+        """
+
+    @property
+    @abstractmethod  # pragma: no cover
+    def nsides(self: DynamicAperture) -> int:
+        """
+        Returns the number of sides of the aperture.
+
+        Returns
+        -------
+        nsides : int
+            The number of sides of the aperture.
+        """
 
 
 #############################
@@ -183,13 +243,13 @@ class CircularAperture(DynamicAperture):
     grad compatible.
 
     ??? abstract "UML"
-        ![UML](../../assets/uml/CircularAperture.png)
+        ![UML](../assets/uml/CircularAperture.png)
 
     Attributes
     ----------
     radius: float, meters
         The radius of the aperture.
-    transformation: CoordTransform
+    transformation: BaseCoordTransform
         The object that applies the coordinate transformations to the aperture.
     occulting: bool
         Is the aperture occulting or transmissive. False results in a
@@ -197,6 +257,10 @@ class CircularAperture(DynamicAperture):
         The approximate pixel width of the soft boundary applied to the aperture.
     normalise : bool
         Whether to normalise the wavefront after passing through the aperture.
+    extent : float, property
+        Derived property from `radius`; maximum aperture extent.
+    nsides : int, property
+        Derived property from aperture type; `0` for circular symmetry.
     """
 
     radius: float
@@ -204,7 +268,7 @@ class CircularAperture(DynamicAperture):
     def __init__(
         self: ApertureLayer,
         radius: float,
-        transformation: CoordTransform = None,
+        transformation: BaseCoordTransform = None,
         occulting: bool = False,
         softening: float = 1.0,
         normalise: bool = False,
@@ -212,13 +276,14 @@ class CircularAperture(DynamicAperture):
         """
         Parameters
         ----------
-        radius: Array, meters
+        radius: float, meters
             The radius of the aperture.
-
+        transformation: BaseCoordTransform = None
+            The object that applies the coordinate transformations to the aperture.
         occulting: bool = False
             Is the aperture occulting or transmissive. False results in a
             transmissive aperture, and True results in an occulting aperture.
-        softening: Array, pixels = np.array(1.)
+        softening: float, pixels = 1.0
             The approximate pixel width of the soft boundary applied to the aperture.
         normalise : bool = False
             Whether to normalise the wavefront after passing through the aperture.
@@ -229,69 +294,36 @@ class CircularAperture(DynamicAperture):
             softening=softening,
             normalise=normalise,
         )
-        self.radius = float(radius)
+        self.radius = np.asarray(radius, float)
 
-    def transmission(
-        self: ApertureLayer, coords: Array, pixel_scale: float
-    ) -> Array:
-        """
-        Calculates the transmission of the aperture at the given coordinates.
-
-        Parameters
-        ----------
-        coords : Array
-            The coordinates to calculate the transmission on.
-        pixel_scale : float
-            The pixel scale of the coordinates.
-
-        Returns
-        -------
-        transmission : Array
-            The transmission of the aperture at the given coordinates.
-        """
+    def transmission(self: ApertureLayer, coords: Array, pixel_scale: float) -> Array:
         if self.transformation is not None:
-            coords = self.transformation.apply(coords)
+            coords = self.transformation(coords)
         clip_val = pixel_scale * self.softness / 2
         return dlu.soft_circle(coords, self.radius, clip_val, self.occulting)
 
     @property
     def extent(self: ApertureLayer) -> float:
-        """
-        Returns the maximum extent of the aperture.
-
-        Returns
-        -------
-        extent : float
-            The maximum extent of the aperture.
-        """
         return self.radius
 
     @property
     def nsides(self: ApertureLayer) -> int:
-        """
-        Returns the number of sides of the aperture.
-
-        Returns
-        -------
-        nsides : int
-            The number of sides of the aperture.
-        """
         return 0
 
 
 class SquareAperture(DynamicAperture):
     """
-    A dynamically generated square aperture parameterised by it side length.
+    A dynamically generated square aperture parameterised by its side length.
     Both jit and grad compatible.
 
     ??? abstract "UML"
-        ![UML](../../assets/uml/SquareAperture.png)
+        ![UML](../assets/uml/SquareAperture.png)
 
     Attributes
     ----------
     width: float, meters
         The side length of the aperture.
-    transformation: CoordTransform
+    transformation: BaseCoordTransform
         The object that applies the coordinate transformations to the aperture.
     occulting: bool
         Is the aperture occulting or transmissive. False results in a
@@ -300,6 +332,10 @@ class SquareAperture(DynamicAperture):
         The approximate pixel width of the soft boundary applied to the aperture.
     normalise : bool
         Whether to normalise the wavefront after passing through the aperture.
+    extent : float, property
+        Derived property from `width`; circumscribed half-diagonal scale.
+    nsides : int, property
+        Derived property from aperture type; `4` sides.
     """
 
     width: float
@@ -307,7 +343,7 @@ class SquareAperture(DynamicAperture):
     def __init__(
         self: ApertureLayer,
         width: float,
-        transformation: CoordTransform = None,
+        transformation: BaseCoordTransform = None,
         occulting: bool = False,
         softening: float = 1.0,
         normalise: bool = False,
@@ -317,7 +353,7 @@ class SquareAperture(DynamicAperture):
         ----------
         width: Array, meters
             The side length of the aperture.
-        transformation: CoordTransform
+        transformation: BaseCoordTransform
             The object that applies the coordinate transformations to the aperture.
         occulting: bool = False
             Is the aperture occulting or transmissive. False results in a
@@ -334,63 +370,30 @@ class SquareAperture(DynamicAperture):
             normalise=normalise,
         )
 
-        self.width = float(width)
+        self.width = np.asarray(width, float)
 
-    def transmission(
-        self: ApertureLayer, coords: Array, pixel_scale: float
-    ) -> Array:
-        """
-        Calculates the transmission of the aperture at the given coordinates.
-
-        Parameters
-        ----------
-        coords : Array
-            The coordinates to calculate the transmission on.
-        pixel_scale : float
-            The pixel scale of the coordinates.
-
-        Returns
-        -------
-        transmission : Array
-            The transmission of the aperture at the given coordinates.
-        """
+    def transmission(self: ApertureLayer, coords: Array, pixel_scale: float) -> Array:
         if self.transformation is not None:
-            coords = self.transformation.apply(coords)
+            coords = self.transformation(coords)
         clip_val = pixel_scale * self.softness / 2
         return dlu.soft_square(coords, self.width, clip_val, self.occulting)
 
     @property
     def extent(self: ApertureLayer) -> float:
-        """
-        Returns the maximum extent of the aperture.
-
-        Returns
-        -------
-        extent : float
-            The maximum extent of the aperture.
-        """
         return np.sqrt(2) * self.width
 
     @property
     def nsides(self: ApertureLayer) -> int:
-        """
-        Returns the number of sides of the aperture.
-
-        Returns
-        -------
-        nsides : int
-            The number of sides of the aperture.
-        """
         return 4
 
 
 class RectangularAperture(DynamicAperture):
     """
-    A dynamically generated rectangular aperture parameterised by it width and height.
+    A dynamically generated rectangular aperture parameterised by its width and height.
     Both jit and grad compatible.
 
     ??? abstract "UML"
-        ![UML](../../assets/uml/RectangularAperture.png)
+        ![UML](../assets/uml/RectangularAperture.png)
 
     Attributes
     ----------
@@ -398,7 +401,7 @@ class RectangularAperture(DynamicAperture):
         The length of the aperture in the y-direction.
     width: float, meters
         The length of the aperture in the x-direction.
-    transformation: CoordTransform
+    transformation: BaseCoordTransform
         The object that applies the coordinate transformations to the aperture.
     occulting: bool
         Is the aperture occulting or transmissive. False results in a
@@ -407,6 +410,10 @@ class RectangularAperture(DynamicAperture):
         The approximate pixel width of the soft boundary applied to the aperture.
     normalise : bool
         Whether to normalise the wavefront after passing through the aperture.
+    extent : float, property
+        Derived property from `height` and `width`; half-diagonal extent.
+    nsides : int, property
+        Derived property from aperture type; `4` sides.
     """
 
     height: float
@@ -416,7 +423,7 @@ class RectangularAperture(DynamicAperture):
         self: ApertureLayer,
         height: float,
         width: float,
-        transformation: CoordTransform = None,
+        transformation: BaseCoordTransform = None,
         occulting: bool = False,
         softening: float = 1.0,
         normalise: bool = False,
@@ -428,7 +435,7 @@ class RectangularAperture(DynamicAperture):
             The length of the aperture in the y-direction.
         width: Array, meters
             The length of the aperture in the x-direction.
-        transformation: CoordTransform
+        transformation: BaseCoordTransform
             The object that applies the coordinate transformations to the aperture.
         occulting: bool = False
             Is the aperture occulting or transmissive. False results in a
@@ -438,8 +445,8 @@ class RectangularAperture(DynamicAperture):
         normalise : bool = False
             Whether to normalise the wavefront after passing through the aperture.
         """
-        self.height = float(height)
-        self.width = float(width)
+        self.height = np.asarray(height, float)
+        self.width = np.asarray(width, float)
 
         super().__init__(
             transformation=transformation,
@@ -448,26 +455,9 @@ class RectangularAperture(DynamicAperture):
             normalise=normalise,
         )
 
-    def transmission(
-        self: ApertureLayer, coords: Array, pixel_scale: float
-    ) -> Array:
-        """
-        Calculates the transmission of the aperture at the given coordinates.
-
-        Parameters
-        ----------
-        coords : Array
-            The coordinates to calculate the transmission on.
-        pixel_scale : float
-            The pixel scale of the coordinates.
-
-        Returns
-        -------
-        transmission : Array
-            The transmission of the aperture at the given coordinates.
-        """
+    def transmission(self: ApertureLayer, coords: Array, pixel_scale: float) -> Array:
         if self.transformation is not None:
-            coords = self.transformation.apply(coords)
+            coords = self.transformation(coords)
         clip_val = pixel_scale * self.softness / 2
         return dlu.soft_rectangle(
             coords, self.width, self.height, clip_val, self.occulting
@@ -475,26 +465,10 @@ class RectangularAperture(DynamicAperture):
 
     @property
     def extent(self: ApertureLayer) -> float:
-        """
-        Returns the maximum extent of the aperture.
-
-        Returns
-        -------
-        extent : float
-            The maximum extent of the aperture.
-        """
         return np.hypot(self.height / 2.0, self.width / 2.0)
 
     @property
     def nsides(self: ApertureLayer) -> int:
-        """
-        Returns the number of sides of the aperture.
-
-        Returns
-        -------
-        nsides : int
-            The number of sides of the aperture.
-        """
         return 4
 
 
@@ -504,7 +478,7 @@ class RegPolyAperture(DynamicAperture):
     number of sides and maximum radius. Both jit and grad compatible.
 
     ??? abstract "UML"
-        ![UML](../../assets/uml/RegPolyAperture.png)
+        ![UML](../assets/uml/RegPolyAperture.png)
 
     Attributes
     ----------
@@ -512,7 +486,7 @@ class RegPolyAperture(DynamicAperture):
         The number of sides of the aperture.
     rmax: float, meters
         The maximum radius to the vertices from its center.
-    transformation: CoordTransform
+    transformation: BaseCoordTransform
         The object that applies the coordinate transformations to the aperture.
     occulting: bool
         Is the aperture occulting or transmissive. False results in a
@@ -521,16 +495,18 @@ class RegPolyAperture(DynamicAperture):
         The approximate pixel width of the soft boundary applied to the aperture.
     normalise : bool
         Whether to normalise the wavefront after passing through the aperture.
+    extent : float, property
+        Derived property from `rmax`; maximum aperture extent.
     """
 
-    nsides: int
+    _nsides: int  # Enables nsides to be a class property to stick to design pattern
     rmax: float
 
     def __init__(
         self: ApertureLayer,
         nsides: int,
         rmax: float,
-        transformation: CoordTransform = None,
+        transformation: BaseCoordTransform = None,
         occulting: bool = False,
         softening: float = 1.0,
         normalise: bool = False,
@@ -542,7 +518,7 @@ class RegPolyAperture(DynamicAperture):
             The number of sides of the aperture.
         rmax: float, meters
             The maximum radius to the vertices from its center.
-        transformation: CoordTransform
+        transformation: BaseCoordTransform
             The object that applies the coordinate transformations to the aperture.
         occulting: bool = False
             Is the aperture occulting or transmissive. False results in a
@@ -552,8 +528,8 @@ class RegPolyAperture(DynamicAperture):
         normalise : bool = False
             Whether to normalise the wavefront after passing through the aperture.
         """
-        self.nsides = int(nsides)
-        self.rmax = float(rmax)
+        self._nsides = int(nsides)
+        self.rmax = np.asarray(rmax, float)
 
         super().__init__(
             transformation=transformation,
@@ -562,26 +538,9 @@ class RegPolyAperture(DynamicAperture):
             normalise=normalise,
         )
 
-    def transmission(
-        self: ApertureLayer, coords: Array, pixel_scale: float
-    ) -> Array:
-        """
-        Calculates the transmission of the aperture at the given coordinates.
-
-        Parameters
-        ----------
-        coords : Array
-            The coordinates to calculate the transmission on.
-        pixel_scale : float
-            The pixel scale of the coordinates.
-
-        Returns
-        -------
-        transmission : Array
-            The transmission of the aperture at the given coordinates.
-        """
+    def transmission(self: ApertureLayer, coords: Array, pixel_scale: float) -> Array:
         if self.transformation is not None:
-            coords = self.transformation.apply(coords)
+            coords = self.transformation(coords)
         clip_val = pixel_scale * self.softness / 2
         return dlu.soft_reg_polygon(
             coords, self.rmax, self.nsides, clip_val, self.occulting
@@ -589,15 +548,11 @@ class RegPolyAperture(DynamicAperture):
 
     @property
     def extent(self: ApertureLayer) -> float:
-        """
-        Returns the maximum extent of the aperture.
-
-        Returns
-        -------
-        extent : float
-            The maximum extent of the aperture.
-        """
         return self.rmax
+
+    @property
+    def nsides(self: ApertureLayer) -> int:
+        return self._nsides
 
 
 class Spider(DynamicAperture):
@@ -606,7 +561,7 @@ class Spider(DynamicAperture):
     number of arms. Both jit and grad compatible.
 
     ??? abstract "UML"
-        ![UML](../../assets/uml/Spider.png)
+        ![UML](../assets/uml/Spider.png)
 
     Attributes
     ----------
@@ -614,7 +569,7 @@ class Spider(DynamicAperture):
         The width of the spider.
     angles: Array, degrees
         The angle of each arm of the spider.
-    transformation: CoordTransform
+    transformation: BaseCoordTransform
         The object that applies the coordinate transformations to the aperture.
     occulting: bool
         Is the aperture occulting or transmissive. False results in a
@@ -623,6 +578,10 @@ class Spider(DynamicAperture):
         The approximate pixel width of the soft boundary applied to the aperture.
     normalise : bool
         Whether to normalise the wavefront after passing through the aperture.
+    extent : float, property
+        Derived property from aperture type; undefined for spiders and raises.
+    nsides : int, property
+        Derived property from aperture type; undefined for spiders and raises.
     """
 
     width: float
@@ -632,7 +591,7 @@ class Spider(DynamicAperture):
         self: ApertureLayer,
         width: float,
         angles: Array,
-        transformation: CoordTransform = None,
+        transformation: BaseCoordTransform = None,
         occulting: bool = True,
         softening: float = 1.0,
         normalise: bool = False,
@@ -644,7 +603,7 @@ class Spider(DynamicAperture):
             The width of the spider.
         angles: Array, degrees
             The angle of each arm of the spider.
-        transformation: CoordTransform
+        transformation: BaseCoordTransform
             The object that applies the coordinate transformations to the aperture.
         occulting: bool = True
             Is the aperture occulting or transmissive. False results in a
@@ -661,29 +620,12 @@ class Spider(DynamicAperture):
             normalise=normalise,
         )
 
-        self.width = float(width)
+        self.width = np.asarray(width, float)
         self.angles = np.asarray(angles, dtype=float)
 
-    def transmission(
-        self: ApertureLayer, coords: Array, pixel_scale: float
-    ) -> Array:
-        """
-        Calculates the transmission of the aperture at the given coordinates.
-
-        Parameters
-        ----------
-        coords : Array
-            The coordinates to calculate the transmission on.
-        pixel_scale : float
-            The pixel scale of the coordinates.
-
-        Returns
-        -------
-        transmission : Array
-            The transmission of the aperture at the given coordinates.
-        """
+    def transmission(self: ApertureLayer, coords: Array, pixel_scale: float) -> Array:
         if self.transformation is not None:
-            coords = self.transformation.apply(coords)
+            coords = self.transformation(coords)
         clip_val = pixel_scale * self.softness / 2
         return dlu.soft_spider(
             coords, self.width, self.angles, clip_val, self.occulting
@@ -691,61 +633,43 @@ class Spider(DynamicAperture):
 
     @property
     def extent(self: ApertureLayer) -> float:
-        """
-        Returns the maximum extent of the aperture.
-
-        Returns
-        -------
-        extent : float
-            The maximum extent of the aperture.
-        """
         raise TypeError("Spiders do not have an extent.")
 
     @property
     def nsides(self: ApertureLayer) -> int:
-        """
-        Returns the number of sides of the aperture.
-
-        Returns
-        -------
-        nsides : int
-            The number of sides of the aperture.
-        """
         raise TypeError("Spiders do not have a number of sides.")
 
 
-# TODO: Should this not have transmission as it is held by its sub-aperture?
-class AberratedAperture(BasisLayer, ApertureLayer):
+class AberratedAperture(ApertureLayer):
     """
     Creates a dynamically generated Aperture with aberrations. Both jit and grad
     compatible.
 
     ??? abstract "UML"
-        ![UML](../../assets/uml/AberratedAperture.png)
+        ![UML](../assets/uml/AberratedAperture.png)
 
     Attributes
     ----------
     aperture: ApertureLayer
         The aperture on which the aberration basis is defined.
-    basis: list[Zernike]
-        A list of basis functions that generate the basis vectors.
-    coefficients: Array
-        The amplitude of each basis vector of the aberrations.
-    as_phase : bool
-        Whether to apply the basis as a phase phase or OPD. If True the basis is
-        applied as a phase, else it is applied as an OPD.
+    aberrations: DynamicZernikeBasis
+        The dynamic Zernike parameterisation of the aberrations.
+    effect : str
+        How to apply the basis: ``"opd"``, ``"phase"``, or ``"amplitude"``.
     normalise : bool
         Whether to normalise the wavefront after passing through the aperture.
     """
 
     aperture: ApertureLayer
+    aberrations: DynamicZernikeBasis
+    effect: str = eqx.field(static=True)
 
     def __init__(
         self: ApertureLayer,
         aperture: ApertureLayer,
         noll_inds: Array,
         coefficients: Array = None,
-        as_phase: bool = False,
+        effect: str = "opd",
     ):
         """
         Parameters
@@ -756,64 +680,56 @@ class AberratedAperture(BasisLayer, ApertureLayer):
             The noll indices of the basis functions to use.
         coefficients: Array = None
             The amplitude of each basis vector of the aberrations.
-        as_phase : bool = False
-            Whether to apply the basis as a phase phase or OPD. If True the basis is
-            applied as a phase, else it is applied as an OPD.
+        effect : str = "opd"
+            How to apply the basis: ``"opd"``, ``"phase"``, or ``"amplitude"``.
         """
         # Ensure aperture is dynamic
         if not isinstance(aperture, DynamicAperture):
             raise TypeError(
-                "AberratedApertures can not contain Static, "
+                "AberratedApertures cannot contain Static, "
                 "Compound or Multi Apertures. AberratedApertures can be "
                 "placed in Compound or Multi Apertures, which can then be "
                 "promoted to Static."
             )
 
-        super().__init__(normalise=aperture.normalise, as_phase=as_phase)
+        super().__init__(normalise=aperture.normalise)
+        if effect not in ("opd", "phase", "amplitude"):
+            raise ValueError("effect must be 'opd', 'phase', or 'amplitude'.")
+        self.effect = effect
 
         # Ensure transmissive
         if aperture.occulting:
-            raise TypeError("AberratedApertures can not be occulting.")
+            raise TypeError("AberratedApertures cannot be occulting.")
 
         if isinstance(aperture, Spider):
-            raise TypeError("AberratedApertures can not be spiders.")
+            raise TypeError("AberratedApertures cannot be spiders.")
 
         # Set Aperture
         self.aperture = aperture
-        self.basis = ZernikeBasis(noll_inds)
-
         if coefficients is None:
             coefficients = np.zeros(len(noll_inds))
-        self.coefficients = np.asarray(coefficients, dtype=float)
+        self.aberrations = DynamicZernikeBasis(
+            js=noll_inds,
+            coefficients=coefficients,
+            nsides=aperture.nsides,
+        )
+
+    @property
+    def coefficients(self: AberratedAperture) -> Array:
+        """The coefficients of the Zernike parameterisation."""
+        return self.aberrations.coefficients
 
     def calculate(self: ApertureLayer):
         """
         Required abstract method. Raises NotImplementedError as it is invalid here.
         """
         raise NotImplementedError(
-            "Aberrated Apertures can not use the .calculate() method because "
+            "Aberrated Apertures cannot use the .calculate() method because "
             "they need coords to be generated on. please use "
             ".eval_basis(coords) method instead."
         )
 
-    def transmission(
-        self: ApertureLayer, coords: Array, pixel_scale: float
-    ) -> Array:
-        """
-        Calculates the transmission of the aperture at the given coordinates.
-
-        Parameters
-        ----------
-        coords : Array
-            The coordinates to calculate the transmission on.
-        pixel_scale : float
-            The pixel scale of the coordinates.
-
-        Returns
-        -------
-        transmission : Array
-            The transmission of the aperture at the given coordinates.
-        """
+    def transmission(self: ApertureLayer, coords: Array, pixel_scale: float) -> Array:
         return self.aperture.transmission(coords, pixel_scale)
 
     def calc_basis(self: ApertureLayer, coords: Array) -> Array:
@@ -831,9 +747,9 @@ class AberratedAperture(BasisLayer, ApertureLayer):
             The basis vectors at the given coordinates.
         """
         if self.aperture.transformation is not None:
-            coords = self.aperture.transformation.apply(coords)
+            coords = self.aperture.transformation(coords)
         coords /= self.aperture.extent
-        return self.basis.calculate_basis(coords, self.aperture.nsides)
+        return self.aberrations.calculate_basis(coordinates=coords)
 
     def eval_basis(self: ApertureLayer, coords: Array) -> Array:
         """
@@ -849,12 +765,14 @@ class AberratedAperture(BasisLayer, ApertureLayer):
         aberrations : Array
             The aberrations at the given coordinates.
         """
-        basis = self.calc_basis(coords)
-        return dlu.eval_basis(basis, self.coefficients)
+        if self.aperture.transformation is not None:
+            coords = self.aperture.transformation(coords)
+        coords /= self.aperture.extent
+        return self.aberrations.evaluate(coordinates=coords)
 
-    def apply(self: ApertureLayer, wavefront: Wavefront) -> Wavefront:
+    def __call__(self: AberratedAperture, wavefront: Wavefront) -> Wavefront:
         """
-        Applies the layer to the wavefront.
+        Applies the aperture transmission and aberrations to the wavefront.
 
         Parameters
         ----------
@@ -867,24 +785,18 @@ class AberratedAperture(BasisLayer, ApertureLayer):
             The transformed wavefront.
         """
         # Transmission
-        wavefront *= self.transmission(
-            wavefront.coordinates, wavefront.pixel_scale
-        )
+        wavefront *= self.transmission(wavefront.coordinates(), wavefront.pixel_scale)
         if self.normalise:
             wavefront = wavefront.normalise()
 
-        # Transform coordinate
-        if self.aperture.transformation is not None:
-            coords = self.aperture.transformation.apply(wavefront.coordinates)
-        else:
-            coords = wavefront.coordinates
-
         # Aberrations
-        aberrations = self.eval_basis(coords)
-        if self.as_phase:
+        aberrations = self.eval_basis(wavefront.coordinates())
+        if self.effect == "phase":
             wavefront = wavefront.add_phase(aberrations)
+        elif self.effect == "opd":
+            wavefront = wavefront.add_opd(aberrations)
         else:
-            wavefront += aberrations
+            wavefront *= 1 + aberrations
         return wavefront
 
 
@@ -893,14 +805,20 @@ class CompositeAperture(BaseDynamicAperture):
     Base class for dynamically generated Apertures that are a combination of various
     different aperture shapes. Both jit and grad compatible.
 
+    ??? abstract "UML"
+        ![UML](../assets/uml/CompositeAperture.png)
+
     Attributes
     ----------
     apertures: dict
        The sub-apertures that make up the full aperture.
-    transformation: CoordTransform
+    transformation: BaseCoordTransform
         The object that applies the coordinate transformations to the aperture.
     normalise : bool
         Whether to normalise the wavefront after passing through the aperture.
+    coefficients : list[Array], property
+        Derived property from contained aberrated apertures; concatenated
+        coefficient sets.
     """
 
     apertures: dict
@@ -908,7 +826,7 @@ class CompositeAperture(BaseDynamicAperture):
     def __init__(
         self: ApertureLayer,
         apertures: list,
-        transformation: CoordTransform = None,
+        transformation: BaseCoordTransform = None,
         normalise: bool = False,
     ):
         """
@@ -916,7 +834,7 @@ class CompositeAperture(BaseDynamicAperture):
         ----------
         apertures: list[ApertureLayer]
             The sub-apertures that make up the full aperture.
-        transformation: CoordTransform
+        transformation: BaseCoordTransform
             The object that applies the coordinate transformations to the aperture.
         normalise : bool = False
             Whether to normalise the wavefront after passing through the aperture.
@@ -927,7 +845,7 @@ class CompositeAperture(BaseDynamicAperture):
             normalise=normalise,
         )
 
-    def __getattr__(self: ApertureLayer, key: str) -> Any:
+    def __getattr__(self: CompositeAperture, key: str) -> Any:
         """
         Raises the contained apertures via their dictionary keys.
 
@@ -943,8 +861,11 @@ class CompositeAperture(BaseDynamicAperture):
         """
         if key in list(self.apertures.keys()):
             return self.apertures[key]
-        else:
-            raise AttributeError(f"{key} not in {self.apertures.keys()}")
+        raise dlu.helpers.missing_attribute_error(
+            self,
+            key,
+            list(self.apertures.keys()),
+        )
 
     def _aberrated_apertures(self: ApertureLayer) -> list[ApertureLayer]:
         """
@@ -956,22 +877,24 @@ class CompositeAperture(BaseDynamicAperture):
             The list of aberrated apertures.
         """
 
-        # Define leaf fn
-        def is_aberrated(leaf):
-            if isinstance(leaf, AberratedAperture):
+        def is_aperture(node):
+            return isinstance(node, ApertureLayer)
+
+        def is_aberrated(node):
+            if isinstance(node, AberratedAperture):
                 return True
-            elif isinstance(leaf, CompoundAperture):
-                if len(leaf._aberrated_apertures()) > 0:
-                    return True
+            elif isinstance(node, CompositeAperture):
+                return len(node._aberrated_apertures()) > 0
             return False
 
-        # Get aberrated apertures
-        # TODO: use partition
-        filter_map = jtu.map(
-            is_aberrated, self.apertures, is_leaf=is_aberrated
-        )
-        aberrated = filter(self.apertures, filter_map)
-        return jtu.flatten(aberrated, is_leaf=is_aberrated)[0]
+        # Build a {key: bool} filter spec, keeping every aperture object atomic
+        filter_spec = jtu.map(is_aberrated, self.apertures, is_leaf=is_aperture)
+
+        # Partition: selected apertures are kept whole; rest become None
+        aberrated, _ = eqx.partition(self.apertures, filter_spec, is_leaf=is_aperture)
+
+        # Flatten, keeping apertures atomic; None slots are dropped automatically
+        return jtu.leaves(aberrated, is_leaf=is_aperture)
 
     @property
     def coefficients(self: ApertureLayer) -> list[Array]:
@@ -1024,9 +947,7 @@ class CompositeAperture(BaseDynamicAperture):
         eval_fn = lambda basis, coeff: dlu.eval_basis(basis, coeff)
         return np.array(jtu.map(eval_fn, basii, coeffs))
 
-    def transmissions(
-        self: ApertureLayer, coords: Array, pixel_scale: float
-    ) -> Array:
+    def transmissions(self: ApertureLayer, coords: Array, pixel_scale: float) -> Array:
         """
         Calculates the transmission of the aperture at the given coordinates.
 
@@ -1047,9 +968,9 @@ class CompositeAperture(BaseDynamicAperture):
         transmissions = jtu.map(eval_fn, self.apertures, is_leaf=leaf_fn)
         return np.squeeze(np.array(jtu.flatten(transmissions)[0]))
 
-    def apply(self: ApertureLayer, wavefront: Wavefront) -> Wavefront:
+    def __call__(self: CompositeAperture, wavefront: Wavefront) -> Wavefront:
         """
-        Applies the layer to the wavefront.
+        Applies the composite aperture transmission and aberrations to the wavefront.
 
         Parameters
         ----------
@@ -1062,31 +983,28 @@ class CompositeAperture(BaseDynamicAperture):
             The transformed wavefront.
         """
         # Transmission
-        wavefront *= self.transmission(
-            wavefront.coordinates, wavefront.pixel_scale
-        )
+        wavefront *= self.transmission(wavefront.coordinates(), wavefront.pixel_scale)
+
+        if self._aberrated_apertures():
+            # Transform coordinate
+            if self.transformation is not None:
+                coords = self.transformation(wavefront.coordinates())
+            else:
+                coords = wavefront.coordinates()
+
+            # Aberrations
+            aberrations = self.eval_basis(coords)
+            # TODO: Add add_phase as an option
+            wavefront = wavefront.add_opd(aberrations)
+
         if self.normalise:
-            return wavefront.normalise()
-
-        # Transform coordinate
-        if self.transformation is not None:
-            coords = self.transformation.apply(wavefront.coordinates)
-        else:
-            coords = wavefront.coordinates
-
-        # Aberrations
-        aberrations = self.eval_basis(coords)
-        # TODO: Add add_phase as an option
-        # if self.as_phase:
-        #     wavefront = wavefront.add_phase(aberrations)
-        # else:
-        wavefront += aberrations
+            wavefront = wavefront.normalise()
         return wavefront
 
 
 class CompoundAperture(CompositeAperture):
     """
-    Dynamically generates an Apertures from a series of overlapping sub-apertures. Both
+    Dynamically generates an aperture from a series of overlapping sub-apertures. Both
     jit and grad compatible.
 
     This class combines the aperture via a _multiplication_ of the sub-apertures. An
@@ -1097,17 +1015,17 @@ class CompoundAperture(CompositeAperture):
     If you want to combine apertures via an _addition_ of the sub-apertures such as an
     aperture mask, use the MultiAperture class.
 
-    Note that this class can not contain a MultiAperture, but MultiApertures can
+    Note that this class cannot contain a MultiAperture, but MultiApertures can
     contain CompoundApertures.
 
     ??? abstract "UML"
-        ![UML](../../assets/uml/CompoundAperture.png)
+        ![UML](../assets/uml/CompoundAperture.png)
 
     Attributes
     ----------
     apertures: dict
         The sub-apertures that make up the full aperture.
-    transformation: CoordTransform
+    transformation: BaseCoordTransform
         The object that applies the coordinate transformations to the aperture.
     normalise : bool
         Whether to normalise the wavefront after passing through the aperture.
@@ -1116,7 +1034,7 @@ class CompoundAperture(CompositeAperture):
     def __init__(
         self: ApertureLayer,
         apertures: list,
-        transformation: CoordTransform = None,
+        transformation: BaseCoordTransform = None,
         normalise: bool = False,
     ):
         """
@@ -1124,7 +1042,7 @@ class CompoundAperture(CompositeAperture):
         ----------
         apertures: list[ApertureLayer]
             The sub-apertures that make up the full aperture.
-        transformation: CoordTransform
+        transformation: BaseCoordTransform
             The object that applies the coordinate transformations to the aperture.
         normalise : bool = False
             Whether to normalise the wavefront after passing through the aperture.
@@ -1142,40 +1060,22 @@ class CompoundAperture(CompositeAperture):
                 naberrated += 1
             if naberrated > 1:
                 raise TypeError(
-                    "CompoundAperture can only have a single "
-                    "AberratedAperture."
+                    "CompoundAperture can only have a single AberratedAperture."
                 )
 
-    def transmission(
-        self: ApertureLayer, coords: Array, pixel_scale: float
-    ) -> Array:
-        """
-        Calculates the transmission of the aperture at the given coordinates.
-
-        Parameters
-        ----------
-        coords : Array
-            The coordinates to calculate the transmission on.
-        pixel_scale : float
-            The pixel scale of the coordinates.
-
-        Returns
-        -------
-        transmission : Array
-            The transmission of the aperture at the given coordinates.
-        """
+    def transmission(self: ApertureLayer, coords: Array, pixel_scale: float) -> Array:
         if self.transformation is not None:
-            coords = self.transformation.apply(coords)
+            coords = self.transformation(coords)
         return self.transmissions(coords, pixel_scale).prod(0)
 
 
 class MultiAperture(CompositeAperture):
     """
-    Dynamically generates an Apertures from a series of separated sub-apertures. Both
+    Dynamically generates an aperture from a series of separated sub-apertures. Both
     jit and grad compatible.
 
     This class combines the aperture via an _addition_ of the sub-apertures. An example
-    would be a aperture mask with multiple holes.
+    would be an aperture mask with multiple holes.
 
     This class can only contain a _multiple_ AberratedAperture, or CompoundApertures.
 
@@ -1183,13 +1083,13 @@ class MultiAperture(CompositeAperture):
     as HST-like aperture, use the CompoundAperture class.
 
     ??? abstract "UML"
-        ![UML](../../assets/uml/MultiAperture.png)
+        ![UML](../assets/uml/MultiAperture.png)
 
     Attributes
     ----------
     apertures: dict
         The sub-apertures that make up the full aperture.
-    transformation: CoordTransform
+    transformation: BaseCoordTransform
         The object that applies the coordinate transformations to the aperture.
     normalise : bool
         Whether to normalise the wavefront after passing through the aperture.
@@ -1211,24 +1111,7 @@ class MultiAperture(CompositeAperture):
         """
         return super().eval_basis(coords).sum(0)
 
-    def transmission(
-        self: ApertureLayer, coords: Array, pixel_scale: float
-    ) -> Array:
-        """
-        Calculates the transmission of the aperture at the given coordinates.
-
-        Parameters
-        ----------
-        coords : Array
-            The coordinates to calculate the transmission on.
-        pixel_scale : float
-            The pixel scale of the coordinates.
-
-        Returns
-        -------
-        transmission : Array
-            The transmission of the aperture at the given coordinates.
-        """
+    def transmission(self: ApertureLayer, coords: Array, pixel_scale: float) -> Array:
         if self.transformation is not None:
-            coords = self.transformation.apply(coords)
+            coords = self.transformation(coords)
         return self.transmissions(coords, pixel_scale).sum(0)

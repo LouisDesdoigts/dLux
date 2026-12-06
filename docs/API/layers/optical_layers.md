@@ -1,5 +1,14 @@
 # Optical Layers
 
+???+ info "BaseLayer"
+    ::: dLux.layers.optical_layers.BaseLayer
+
+???+ info "OpticalLayer"
+    ::: dLux.layers.optical_layers.OpticalLayer
+
+???+ info "Interpolate"
+    ::: dLux.layers.optical_layers.Interpolate
+
 ???+ info "TransmissiveLayer"
     ::: dLux.layers.optical_layers.TransmissiveLayer
 

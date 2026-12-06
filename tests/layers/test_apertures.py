@@ -12,10 +12,9 @@ from dLux.layers import (
     CompoundAperture,
     MultiAperture,
 )
-from dLux import Wavefront, CoordTransform
+from dLux import Wavefront, CoordTransform, DistortedCoords
 
-
-wf = Wavefront(16, 1, 1e-6)
+wf = Wavefront(npixels=16, diameter=1, wavelength=1e-6)
 
 
 @pytest.fixture
@@ -53,16 +52,14 @@ def _test_nsides(aperture):
 # Basic tests
 @pytest.mark.parametrize("occulting", [True, False])
 @pytest.mark.parametrize("normalise", [True, False])
-@pytest.mark.parametrize("transformation", [None, CoordTransform()])
-def test_circular_aperture(
-    rmax, occulting, softening, normalise, transformation
-):
-    ap = CircularAperture(
-        rmax, transformation, occulting, softening, normalise
-    )
+@pytest.mark.parametrize("transformation", [None, CoordTransform(), DistortedCoords()])
+def test_circular_aperture(rmax, occulting, softening, normalise, transformation):
+    ap = CircularAperture(rmax, transformation, occulting, softening, normalise)
     _test_apply(ap)
     _test_extent(ap)
     _test_nsides(ap)
+    assert ap.softness.shape == ()
+    assert ap.radius.shape == ()
 
     # Small hack here to test softening parameter
     with pytest.raises(ValueError):
@@ -71,50 +68,49 @@ def test_circular_aperture(
 
 @pytest.mark.parametrize("occulting", [True, False])
 @pytest.mark.parametrize("normalise", [True, False])
-@pytest.mark.parametrize("transformation", [None, CoordTransform()])
-def test_square_aperture(
-    rmax, occulting, softening, normalise, transformation
-):
+@pytest.mark.parametrize("transformation", [None, CoordTransform(), DistortedCoords()])
+def test_square_aperture(rmax, occulting, softening, normalise, transformation):
     ap = SquareAperture(rmax, transformation, occulting, softening, normalise)
     _test_apply(ap)
     _test_extent(ap)
     _test_nsides(ap)
+    assert ap.width.shape == ()
 
 
 @pytest.mark.parametrize("occulting", [True, False])
 @pytest.mark.parametrize("normalise", [True, False])
-@pytest.mark.parametrize("transformation", [None, CoordTransform()])
-def test_rectangular_aperture(
-    rmax, occulting, softening, normalise, transformation
-):
+@pytest.mark.parametrize("transformation", [None, CoordTransform(), DistortedCoords()])
+def test_rectangular_aperture(rmax, occulting, softening, normalise, transformation):
     ap = RectangularAperture(
         rmax, rmax, transformation, occulting, softening, normalise
     )
     _test_apply(ap)
     _test_extent(ap)
     _test_nsides(ap)
+    assert ap.height.shape == ()
+    assert ap.width.shape == ()
 
 
 @pytest.mark.parametrize("occulting", [True, False])
 @pytest.mark.parametrize("normalise", [True, False])
-@pytest.mark.parametrize("transformation", [None, CoordTransform()])
+@pytest.mark.parametrize("transformation", [None, CoordTransform(), DistortedCoords()])
 def test_reg_poly_aperture(
     rmax, n_sides, occulting, softening, normalise, transformation
 ):
-    ap = RegPolyAperture(
-        n_sides, rmax, transformation, occulting, softening, normalise
-    )
+    ap = RegPolyAperture(n_sides, rmax, transformation, occulting, softening, normalise)
     _test_apply(ap)
     _test_extent(ap)
     _test_nsides(ap)
+    assert ap.rmax.shape == ()
 
 
 @pytest.mark.parametrize("occulting", [True, False])
 @pytest.mark.parametrize("normalise", [True, False])
-@pytest.mark.parametrize("transformation", [None, CoordTransform()])
+@pytest.mark.parametrize("transformation", [None, CoordTransform(), DistortedCoords()])
 def test_spider(rmax, angles, occulting, softening, normalise, transformation):
     ap = Spider(rmax, angles, transformation, occulting, softening, normalise)
     _test_apply(ap)
+    assert ap.width.shape == ()
     with pytest.raises(TypeError):
         _test_extent(ap)
     with pytest.raises(TypeError):
@@ -134,6 +130,16 @@ def test_non_tf(rmax):
         CircularAperture(rmax, transformation=2)
 
 
+@pytest.mark.parametrize(
+    "aperture",
+    [CircularAperture(2.4), SquareAperture(4.8)],
+)
+def test_oversized_aperture_transmission(aperture):
+    wavefront = Wavefront(npixels=16, diameter=1, wavelength=1e-6)
+    transmission = aperture.transmission(wavefront.coordinates(), wavefront.pixel_scale)
+    assert np.allclose(transmission, 1)
+
+
 # Testing other aperture types separately, as they are more complex
 
 
@@ -148,7 +154,7 @@ def aperture(rmax):
 
 
 @pytest.mark.parametrize("coefficients", [None, np.zeros(4)])
-@pytest.mark.parametrize("as_phase", [True, False])
+@pytest.mark.parametrize("effect", ["opd", "phase", "amplitude"])
 @pytest.mark.parametrize(
     "aperture",
     [
@@ -156,8 +162,8 @@ def aperture(rmax):
         CircularAperture(0.1, CoordTransform()),
     ],
 )
-def test_aberrated_aperture(aperture, noll_indices, coefficients, as_phase):
-    ap = AberratedAperture(aperture, noll_indices, coefficients, as_phase)
+def test_aberrated_aperture(aperture, noll_indices, coefficients, effect):
+    ap = AberratedAperture(aperture, noll_indices, coefficients, effect)
     _test_apply(ap)
 
 
@@ -170,6 +176,27 @@ def test_aberrated_aperture_error(noll_indices, rmax, angles):
         AberratedAperture(None, noll_indices)
     with pytest.raises(NotImplementedError):
         AberratedAperture(CircularAperture(rmax), noll_indices).calculate()
+    with pytest.raises(ValueError, match="effect"):
+        AberratedAperture(CircularAperture(rmax), noll_indices, effect="invalid")
+
+
+def test_aberrated_aperture_transformed_basis(noll_indices):
+    aperture = CircularAperture(0.1, transformation=CoordTransform())
+    aberrated = AberratedAperture(aperture, noll_indices)
+
+    assert aberrated.calc_basis(wf.coordinates()).shape == (
+        len(noll_indices),
+        wf.npixels,
+        wf.npixels,
+    )
+
+
+def test_aberrated_amplitude_is_perturbation_from_unity(noll_indices):
+    aperture = CircularAperture(0.1)
+    plain = aperture(wf)
+    aberrated = AberratedAperture(aperture, noll_indices, effect="amplitude")(wf)
+
+    assert np.allclose(aberrated.amplitude, plain.amplitude)
 
 
 @pytest.fixture
@@ -178,11 +205,9 @@ def aperture_list(noll_indices, rmax):
     return [ap, AberratedAperture(ap, noll_indices)]
 
 
-@pytest.mark.parametrize("transformation", [None, CoordTransform()])
+@pytest.mark.parametrize("transformation", [None, CoordTransform(), DistortedCoords()])
 @pytest.mark.parametrize("normalise", [True, False])
-def test_compound_aperture(
-    aperture_list, transformation, normalise, noll_indices
-):
+def test_compound_aperture(aperture_list, transformation, normalise, noll_indices):
     ap = CompoundAperture(aperture_list, transformation, normalise)
     _test_apply(ap)
 
@@ -197,11 +222,23 @@ def test_compound_aperture(
         CompoundAperture([aber_ap, aber_ap])
 
 
-@pytest.mark.parametrize("transformation", [None, CoordTransform()])
+def test_compound_aperture_without_aberrations():
+    aperture = CompoundAperture([CircularAperture(0.4)])
+    _test_apply(aperture)
+
+
+def test_compound_aperture_normalises_after_aberrations():
+    aperture = CircularAperture(2.4)
+    aberrated = AberratedAperture(aperture, [2], coefficients=np.array([1e-7]))
+    result = CompoundAperture([aberrated], normalise=True)(wf)
+
+    assert np.allclose(result.power, 1)
+    assert not np.allclose(result.phase, 0)
+
+
+@pytest.mark.parametrize("transformation", [None, CoordTransform(), DistortedCoords()])
 @pytest.mark.parametrize("normalise", [True, False])
-def test_multi_aperture(
-    aperture_list, transformation, normalise, noll_indices
-):
+def test_multi_aperture(aperture_list, transformation, normalise, noll_indices):
     ap = MultiAperture(aperture_list, transformation, normalise)
     _test_apply(ap)
 
