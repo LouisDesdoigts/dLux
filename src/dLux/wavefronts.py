@@ -807,9 +807,85 @@ class Wavefront(zdx.Base):
     #######################
     ### New Propagators ###
     #######################
-    def propagate_ASM(self):
-        """Angular spectrum free-space propagation"""
-        raise NotImplementedError()
+    def propagate_ASM(
+        self: Wavefront,
+        z: float,
+        n: float = 1.0,
+        pad_width: int = 0,
+        bandlimit: bool = True,
+        remove_evanescent: bool = False,
+        kykx: Array | None = None,
+        shift_yx: Array | None = None,
+        output_dx: float | None = None,
+        output_npixels: int | None = None,
+        spec_out: CoordSpec | None = None,
+        use_czt: bool = True,
+    ) -> Wavefront:
+        """
+        Propagates the wavefront using the exact angular spectrum method (ASM).
+
+        Performs free-space propagation over a physical distance `z` without the
+        Fresnel/paraxial approximation. Supports band-limiting (Matsushima & Shimobaba
+        2009), off-axis propagation, output-plane shifting, and CZT-based resampling.
+
+        Parameters
+        ----------
+        z : float, meters
+            The propagation distance. Negative values propagate backward.
+        n : float = 1.0
+            The refractive index of the medium.
+        pad_width : int = 0
+            Zero-padding per side in pixels.
+        bandlimit : bool = True
+            Whether to apply the band-limiting filter to suppress aliasing.
+        remove_evanescent : bool = False
+            If True, clamp evanescent waves to zero.
+        kykx : Array | None = None
+            Off-axis wave vector `[ky, kx]` in cycles/meter.
+        shift_yx : Array | None = None
+            Output-plane shift `[y, x]` in meters.
+        output_dx : float | None = None, meters/pixel
+            Output pixel scale. Activates CZT resampling when `use_czt=True`.
+        output_npixels : int | None = None
+            Output size in pixels (square). Defaults to the input size.
+        spec_out : CoordSpec | None = None
+            Optional output coordinate specification. Cannot be combined with
+            `output_dx` or `output_npixels`.
+        use_czt : bool = True
+            Whether to use CZT resampling when output sampling is specified.
+
+        Returns
+        -------
+        wavefront : Wavefront
+            Propagated wavefront with updated phasor and pixel scale.
+        """
+        if spec_out is not None:
+            if output_dx is not None or output_npixels is not None:
+                raise ValueError(
+                    "Cannot specify both spec_out and output_dx or output_npixels."
+                )
+            output_dx = spec_out.d
+            output_npixels = spec_out.n
+            if shift_yx is None and spec_out.c is not None:
+                shift_yx = np.broadcast_to(spec_out.c, (2,))
+
+        phasor, pixel_scale = dlu.asm_propagate(
+            self.phasor,
+            self.wavelength,
+            self.pixel_scale,
+            z,
+            n=n,
+            pad_width=pad_width,
+            bandlimit=bandlimit,
+            remove_evanescent=remove_evanescent,
+            kykx=kykx,
+            shift_yx=shift_yx,
+            output_dx=output_dx,
+            output_npixels=output_npixels,
+            use_czt=use_czt,
+        )
+
+        return self.set(phasor=phasor, pixel_scale=pixel_scale)
 
     def propagate_fresnel(self):
         """LCT-based MFT Fresnel propagation"""
@@ -920,86 +996,3 @@ class Wavefront(zdx.Base):
     def __itruediv__(self: Wavefront, other: Wavefront | Array | None) -> Wavefront:
         """In-place division."""
         return self.__truediv__(other)
-
-    def propagate_asm(
-        self: Wavefront,
-        z: float,
-        n: float = 1.0,
-        pad_width: int = 0,
-        bandlimit: bool = True,
-        remove_evanescent: bool = False,
-        kykx: Array = None,
-        shift_yx: Array = None,
-        output_dx: float = None,
-        output_npixels: int = None,
-        use_czt: bool = True,
-    ) -> Wavefront:
-        """
-        Propagates the wavefront using the exact angular spectrum method (ASM).
-
-        Performs free-space propagation over a physical distance `z` without
-        the Fresnel/paraxial approximation. Supports band-limiting
-        (Matsushima & Shimobaba 2009), off-axis propagation, output-plane
-        shifting, and CZT-based output resampling.
-
-        Parameters
-        ----------
-        z : float, meters
-            The propagation distance. Negative values propagate backward.
-        n : float = 1.0
-            The refractive index of the medium.
-        pad_width : int = 0
-            Zero-padding per side in pixels.
-        bandlimit : bool = True
-            Whether to apply the band-limiting filter to suppress aliasing.
-        remove_evanescent : bool = False
-            If True, clamp evanescent waves to zero.
-        kykx : Array = None
-            Off-axis wave vector `[ky, kx]` in cycles/meter.
-        shift_yx : Array = None
-            Output-plane shift `[y, x]` in meters.
-        output_dx : float = None, meters/pixel
-            Output pixel scale. Activates CZT resampling when `use_czt=True`.
-        output_npixels : int = None
-            Output size in pixels (square). Defaults to the input size.
-        use_czt : bool = True
-            Whether to use CZT resampling when `output_dx` or `output_npixels`
-            is specified.
-
-        Returns
-        -------
-        wavefront : Wavefront
-            The propagated wavefront.
-        """
-        if self.units != "Cartesian":
-            raise ValueError(
-                "propagate_asm requires Cartesian units; "
-                f"got plane={self.plane}, units={self.units}."
-            )
-
-        phasor, pixel_scale = dlu.asm_propagate(
-            self.phasor,
-            self.wavelength,
-            self.pixel_scale,
-            z,
-            n=n,
-            pad_width=pad_width,
-            bandlimit=bandlimit,
-            remove_evanescent=remove_evanescent,
-            kykx=kykx,
-            shift_yx=shift_yx,
-            output_dx=output_dx,
-            output_npixels=output_npixels,
-            use_czt=use_czt,
-        )
-
-        return self.set(
-            ["amplitude", "phase", "pixel_scale", "plane", "units"],
-            [
-                np.abs(phasor),
-                np.angle(phasor),
-                pixel_scale,
-                "Intermediate",
-                "Cartesian",
-            ],
-        )

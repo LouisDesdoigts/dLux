@@ -7,7 +7,7 @@ from dLux.layers import (
     FFT,
     AngularSpectrum,
 )
-from dLux import Wavefront
+from dLux import CoordSpec, Wavefront
 
 wf = Wavefront(npixels=16, diameter=1, wavelength=1e-6)
 
@@ -65,27 +65,34 @@ def test_mft(focal_length, npixels, pixel_scale):
 
 
 def test_angular_spectrum():
-    asm_wf = Wavefront(npixels=64, diameter=40.0, wavelength=0.532)
+    asm_wf = Wavefront(wavelength=0.532, npixels=64, diameter=40.0)
     dx = float(asm_wf.pixel_scale)
 
     # Standard ASM propagation and band-limiting toggle
-    out_bl = AngularSpectrum(z=100.0, pad_width=32, bandlimit=True).apply(
-        asm_wf
-    )
-    out_nobl = AngularSpectrum(z=100.0, pad_width=32, bandlimit=False).apply(
-        asm_wf
-    )
+    layer_bl = AngularSpectrum(z=100.0, pad_width=32, bandlimit=True)
+    layer_nobl = AngularSpectrum(z=100.0, pad_width=32, bandlimit=False)
+    assert layer_bl.z.shape == ()
+    assert layer_bl.n.shape == ()
+
+    out_bl = layer_bl(asm_wf)
+    out_nobl = layer_nobl(asm_wf)
     assert isinstance(out_bl, Wavefront)
-    assert out_bl.plane == "Intermediate"
     assert out_bl.npixels == 64
     assert not np.allclose(out_bl.amplitude, out_nobl.amplitude)
 
-    # CZT resampling
-    czt_out = AngularSpectrum(
+    # CZT resampling via explicit output_dx/output_npixels and via CoordSpec
+    czt_layer = AngularSpectrum(
         z=100.0, pad_width=32, output_dx=dx / 2, output_npixels=32
-    ).apply(asm_wf)
+    )
+    assert czt_layer.output_dx.shape == ()
+    czt_out = czt_layer(asm_wf)
     assert czt_out.npixels == 32
     assert np.allclose(czt_out.pixel_scale, dx / 2, atol=1e-6)
+
+    spec_out = AngularSpectrum(
+        z=100.0, pad_width=32, spec_out=CoordSpec(n=32, d=dx / 2, c=0.0)
+    )(asm_wf)
+    assert np.allclose(spec_out.phasor, czt_out.phasor, atol=1e-6)
 
     # Validation checks
     with pytest.raises(ValueError):
@@ -94,3 +101,5 @@ def test_angular_spectrum():
         AngularSpectrum(z=100.0, kykx=[1.0])
     with pytest.raises(ValueError):
         AngularSpectrum(z=100.0, shift_yx=[1.0])
+    with pytest.raises(ValueError):
+        AngularSpectrum(z=100.0, output_dx=dx / 2, spec_out=CoordSpec(n=32, d=dx / 2))
