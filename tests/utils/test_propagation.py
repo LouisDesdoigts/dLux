@@ -282,6 +282,17 @@ class TestASM:
         H_bl = propagation_utils.compute_asm_propagator(npix, wl, dx, z, bandlimit=True)
         assert np.sum(np.abs(H_bl) > 1e-6) <= np.sum(np.abs(H) > 1e-6)
 
+        # Large off-axis shift (> extent/2) shifts passband strictly to positive fx
+        large_shift = np.array([0.0, 0.75 * npix * dx])
+        H_shifted = np.fft.fftshift(
+            propagation_utils.compute_asm_propagator(
+                npix, wl, dx, z, bandlimit=True, shift_yx=large_shift
+            )
+        )
+        freqs = np.fft.fftshift(np.fft.fftfreq(npix)) / dx
+        assert np.allclose(H_shifted[:, freqs < 0], 0.0)
+        assert np.any(np.abs(H_shifted[:, freqs > 0]) > 0.5)
+
         # Zero propagation distance is the identity transfer function
         H_zero = propagation_utils.compute_asm_propagator(npix, wl, dx, 0.0)
         assert np.allclose(H_zero, 1.0, atol=1e-5)

@@ -859,6 +859,7 @@ class Wavefront(zdx.Base):
         wavefront : Wavefront
             Propagated wavefront with updated phasor and pixel scale.
         """
+        center = self.center
         if spec_out is not None:
             if output_dx is not None or output_npixels is not None:
                 raise ValueError(
@@ -868,6 +869,7 @@ class Wavefront(zdx.Base):
             output_npixels = spec_out.n
             if shift_yx is None and spec_out.c is not None:
                 shift_yx = np.broadcast_to(spec_out.c, (2,))
+                center = np.asarray(spec_out.c, float)
 
         phasor, pixel_scale = dlu.asm_propagate(
             self.phasor,
@@ -885,7 +887,7 @@ class Wavefront(zdx.Base):
             use_czt=use_czt,
         )
 
-        return self.set(phasor=phasor, pixel_scale=pixel_scale)
+        return self.set(phasor=phasor, pixel_scale=pixel_scale, center=center)
 
     def propagate_fresnel(self):
         """LCT-based MFT Fresnel propagation"""

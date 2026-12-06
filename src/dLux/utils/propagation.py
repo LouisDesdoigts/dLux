@@ -389,18 +389,17 @@ def compute_asm_propagator(
     if remove_evanescent:
         H = np.where(kernel > 0.0, H, 0.0)
 
-    # Band-limiting filter (Matsushima & Shimobaba 2009; Matsushima 2010)
+    # Band-limiting (Matsushima & Shimobaba 2009; Matsushima 2010 Table 1)
     if bandlimit:
-        extent = npixels * pixel_scale
-        df = 1.0 / extent
-        k_lim_p = ((shift_yx + 1 / (2 * df)) ** (-2) * z**2 + 1) ** (-0.5) / wavelength
-        k_lim_n = ((shift_yx - 1 / (2 * df)) ** (-2) * z**2 + 1) ** (-0.5) / wavelength
-        k0 = 0.5 * (
-            np.sign(shift_yx + extent) * k_lim_p + np.sign(shift_yx - extent) * k_lim_n
-        )
-        k_max = 0.5 * (
-            np.sign(shift_yx + extent) * k_lim_p - np.sign(shift_yx - extent) * k_lim_n
-        )
+        half_extent = 0.5 * npixels * pixel_scale
+        a_p = shift_yx + half_extent
+        a_n = shift_yx - half_extent
+        d_p = np.hypot(a_p, z)
+        d_n = np.hypot(a_n, z)
+        k_lim_p = (n / wavelength) * np.where(d_p > 0.0, a_p / d_p, 0.0)
+        k_lim_n = (n / wavelength) * np.where(d_n > 0.0, a_n / d_n, 0.0)
+        k0 = 0.5 * (k_lim_p + k_lim_n)
+        k_max = 0.5 * (k_lim_p - k_lim_n)
         H_filt = np.abs(f_grid - k0) <= k_max
         H = H * (H_filt[..., 0] * H_filt[..., 1])
 

@@ -255,10 +255,11 @@ class TestWavefront:
         assert np.allclose(zoom_wf.pixel_scale, dx / 4, atol=1e-6)
 
         spec_wf = wf.propagate_ASM(
-            z, pad_width=32, spec_out=CoordSpec(n=32, d=dx / 2, c=0.0)
+            z, pad_width=32, spec_out=CoordSpec(n=32, d=dx / 2, c=1.0)
         )
         assert spec_wf.npixels == 32
         assert np.allclose(spec_wf.pixel_scale, dx / 2, atol=1e-6)
+        assert np.allclose(spec_wf.center, 1.0)
 
         with pytest.raises(ValueError, match="spec_out"):
             wf.propagate_ASM(z, output_dx=dx / 2, spec_out=CoordSpec(n=32, d=dx / 2))
