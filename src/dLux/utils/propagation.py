@@ -1,8 +1,17 @@
+from __future__ import annotations
+
 import jax.numpy as np
 from jax import Array, vmap
 import dLux.utils as dlu
 
-__all__ = ["FFT", "MFT"]
+__all__ = [
+    "FFT",
+    "MFT",
+    "czt",
+    "compute_asm_propagator",
+    "asm_propagate",
+    "compute_padding_asm",
+]
 
 
 def FFT(
@@ -254,3 +263,305 @@ def MFT(
     phasor *= np.exp(np.log(nfringes) - (np.log(npixels_in) + np.log(npixels_out)))
 
     return phasor
+
+
+def czt(
+    x: Array,
+    m: int,
+    a: complex,
+    w: complex,
+    axis: int = -1,
+) -> Array:
+    """
+    Computes the chirp Z-transform (CZT) using Bluestein's algorithm.
+
+    Evaluates the Z-transform of `x` at `m` points along a complex spiral defined by
+    starting point `a` and step ratio `w`. Implemented in pure `jax.numpy` for
+    `jax.jit` and `jax.grad` compatibility.
+
+    Ported from chromatix (https://github.com/chromatix-team/chromatix).
+
+    Parameters
+    ----------
+    x : Array
+        The input signal.
+    m : int
+        The number of output samples.
+    a : complex
+        The starting point on the complex plane.
+    w : complex
+        The ratio between successive evaluation points.
+    axis : int = -1
+        The axis along which to compute the CZT.
+
+    Returns
+    -------
+    y : Array
+        The chirp Z-transform of `x`.
+    """
+    n_in = x.shape[axis]
+    n_czt = m + n_in - 1
+    k = np.arange(n_czt)
+    wk2 = w ** (k**2 / 2)
+    Awk2 = a ** (-k[:n_in]) * wk2[:n_in]
+    Fwk2 = np.fft.fft(1 / np.hstack((wk2[n_in - 1 : 0 : -1], wk2[:m])), n_czt)
+    wk2 = wk2[:m]
+    x = np.moveaxis(x, axis, -1)
+    y = np.fft.ifft(np.fft.fft(x * Awk2, n_czt, axis=-1) * Fwk2, axis=-1)
+    y = y[..., n_in - 1 : n_in + m - 1] * wk2
+    return np.moveaxis(y, -1, axis)
+
+
+def compute_asm_propagator(
+    npixels: int,
+    wavelength: float,
+    pixel_scale: float,
+    z: float,
+    n: float = 1.0,
+    kykx: Array | None = None,
+    bandlimit: bool = False,
+    shift_yx: Array | None = None,
+    remove_evanescent: bool = False,
+) -> Array:
+    """
+    Computes the exact angular spectrum method (ASM) transfer function:
+
+        H(fx, fy) = exp(i 2pi z n/lam * sqrt(1 - (lam/n)^2 (fx^2 + fy^2)))
+
+    Ported from chromatix (https://github.com/chromatix-team/chromatix).
+
+    Parameters
+    ----------
+    npixels : int
+        The field size in pixels (square).
+    wavelength : float, meters
+        The wavelength of the field.
+    pixel_scale : float, meters/pixel
+        The spatial sampling interval.
+    z : float, meters
+        The propagation distance. Negative values propagate backward.
+    n : float = 1.0
+        The refractive index of the medium.
+    kykx : Array | None = None
+        Off-axis wave vector `[ky, kx]` in cycles/meter. Shifts the transfer function
+        centre in frequency space.
+    bandlimit : bool = False
+        Whether to apply the band-limiting filter (Matsushima & Shimobaba 2009;
+        Matsushima 2010).
+    shift_yx : Array | None = None
+        Output-plane shift `[y, x]` in meters, encoded as a linear phase ramp. Only
+        applied on the non-CZT path (CZT handles shifts via its evaluation bounds).
+    remove_evanescent : bool = False
+        If True, zero out evanescent modes (`kernel <= 0`). If False, retain evanescent
+        waves with exponential decay via a complex square root.
+
+    Returns
+    -------
+    H : Array
+        Transfer function in `ifftshift` layout, ready for multiplication with
+        `fft2(phasor)`.
+    """
+    kykx = np.zeros(2) if kykx is None else np.asarray(kykx, dtype=float)
+    shift_yx = np.zeros(2) if shift_yx is None else np.asarray(shift_yx, dtype=float)
+
+    # Centred frequency grid (cycles / meter)
+    freqs = np.fft.fftshift(np.fft.fftfreq(npixels)) / pixel_scale
+    FY, FX = np.meshgrid(freqs, freqs, indexing="ij")
+    f_grid = np.stack([FY, FX], axis=-1)
+
+    # Kernel argument: 1 - (lam / n)^2 * ((fy - ky)^2 + (fx - kx)^2)
+    f_shifted = f_grid - kykx
+    kernel = 1 - (wavelength / n) ** 2 * np.sum(f_shifted**2, axis=-1)
+
+    if remove_evanescent:
+        # Guard sqrt(0) so reverse-mode gradients remain finite
+        safe_kernel = np.where(kernel > 0.0, kernel, 1.0)
+        delay = np.where(kernel > 0.0, np.sqrt(safe_kernel), 0.0)
+    else:
+        delay = np.sqrt(kernel.astype(complex))
+
+    # Full propagation phase including linear output-plane shift
+    out_shift = 2 * np.pi * np.sum(f_grid * shift_yx, axis=-1)
+    phase = 2 * np.pi * (np.abs(z) * n / wavelength) * delay + out_shift
+    H_pos = np.exp(1j * phase)
+    H = np.where(z >= 0, H_pos, np.conj(H_pos))
+
+    if remove_evanescent:
+        H = np.where(kernel > 0.0, H, 0.0)
+
+    # Band-limiting (Matsushima & Shimobaba 2009; Matsushima 2010 Table 1)
+    if bandlimit:
+        half_extent = 0.5 * npixels * pixel_scale
+        a_p = shift_yx + half_extent
+        a_n = shift_yx - half_extent
+        d_p = np.hypot(a_p, z)
+        d_n = np.hypot(a_n, z)
+        k_lim_p = (n / wavelength) * np.where(d_p > 0.0, a_p / d_p, 0.0)
+        k_lim_n = (n / wavelength) * np.where(d_n > 0.0, a_n / d_n, 0.0)
+        k0 = 0.5 * (k_lim_p + k_lim_n)
+        k_max = 0.5 * (k_lim_p - k_lim_n)
+        H_filt = np.abs(f_grid - k0) <= k_max
+        H = H * (H_filt[..., 0] * H_filt[..., 1])
+
+    return np.fft.ifftshift(H)
+
+
+def asm_propagate(
+    phasor: Array,
+    wavelength: float,
+    pixel_scale: float,
+    z: float,
+    n: float = 1.0,
+    pad_width: int = 0,
+    bandlimit: bool = True,
+    remove_evanescent: bool = False,
+    kykx: Array | None = None,
+    shift_yx: Array | None = None,
+    output_dx: float | None = None,
+    output_npixels: int | None = None,
+    use_czt: bool = True,
+) -> tuple[Array, Array]:
+    """
+    Propagates a complex field using the angular spectrum method (ASM).
+
+    Supports standard, band-limited, off-axis, shifted, and scaled free-space
+    propagation. When `output_dx` or `output_npixels` is provided (and `use_czt=True`),
+    the chirp Z-transform resamples the output plane.
+
+    Ported from chromatix (https://github.com/chromatix-team/chromatix).
+
+    Parameters
+    ----------
+    phasor : Array[complex]
+        The input complex field (square, 2D).
+    wavelength : float, meters
+        The wavelength of the field.
+    pixel_scale : float, meters/pixel
+        The input pixel scale.
+    z : float, meters
+        The propagation distance. Negative values propagate backward.
+    n : float = 1.0
+        The refractive index of the medium.
+    pad_width : int = 0
+        Zero-padding per side in pixels.
+    bandlimit : bool = True
+        Whether to apply the band-limiting filter.
+    remove_evanescent : bool = False
+        Whether to clamp evanescent waves to zero.
+    kykx : Array | None = None
+        Off-axis wave vector `[ky, kx]` in cycles/meter.
+    shift_yx : Array | None = None
+        Output-plane shift `[y, x]` in meters.
+    output_dx : float | None = None, meters/pixel
+        Output pixel scale. Activates CZT resampling when `use_czt=True`.
+    output_npixels : int | None = None
+        Output size in pixels (square). Defaults to the input size.
+    use_czt : bool = True
+        Whether to use CZT resampling when `output_dx` or `output_npixels` is
+        specified.
+
+    Returns
+    -------
+    phasor : Array[complex]
+        The propagated field.
+    pixel_scale_out : Array
+        The output pixel scale.
+    """
+    npixels_in = phasor.shape[-1]
+    shift_yx = np.zeros(2) if shift_yx is None else np.asarray(shift_yx, dtype=float)
+
+    # Only use CZT when output resampling is requested
+    use_czt = use_czt and (output_dx is not None or output_npixels is not None)
+
+    if pad_width > 0:
+        phasor = np.pad(phasor, pad_width)
+    npix = phasor.shape[-1]
+
+    propagator = compute_asm_propagator(
+        npix,
+        wavelength,
+        pixel_scale,
+        z,
+        n,
+        kykx=kykx,
+        bandlimit=bandlimit,
+        shift_yx=None if use_czt else shift_yx,
+        remove_evanescent=remove_evanescent,
+    )
+
+    if not use_czt:
+        phasor = np.fft.ifft2(np.fft.fft2(phasor) * propagator)
+        if pad_width > 0:
+            phasor = phasor[pad_width:-pad_width, pad_width:-pad_width]
+        return phasor, np.asarray(pixel_scale, float)
+
+    # CZT output resampling
+    out_dx = np.asarray(pixel_scale if output_dx is None else output_dx, dtype=float)
+    out_n = npixels_in if output_npixels is None else int(output_npixels)
+    in_extent = npix * pixel_scale
+    alpha = out_dx * in_extent
+
+    # Forward FFT into centred spectrum
+    phasor = np.fft.fftshift(propagator * np.fft.fft2(np.fft.ifftshift(phasor)))
+
+    # Output spatial bounds and centering phase indices
+    half = out_n / 2.0
+    limits_min = shift_yx - half * out_dx
+    limits_max = shift_yx + (half - 1) * out_dx
+    center = (out_n - 1) // 2
+    out_idx = np.arange(out_n)
+
+    # CZT along each spatial axis
+    for d, ax in enumerate((-2, -1)):
+        a_czt = np.exp(-1j * 2 * np.pi / in_extent * limits_min[d])
+        w_czt = np.exp(
+            1j * 2 * np.pi / in_extent * (limits_max[d] - limits_min[d]) / (out_n - 1)
+        )
+        phasor = czt(phasor, m=out_n, a=a_czt, w=w_czt, axis=ax)
+
+        # Centering modulation
+        phasor = np.moveaxis(phasor, ax, -1)
+        C = w_czt ** (-center * out_idx) * a_czt**center
+        phasor = np.moveaxis(phasor * C, -1, ax)
+
+    # Normalise
+    phasor /= alpha**2
+    return phasor, out_dx
+
+
+def compute_padding_asm(
+    npixels: int,
+    wavelength: float,
+    pixel_scale: float,
+    z: float,
+) -> int:
+    """
+    Estimates zero-padding per side for ASM propagation.
+
+    Based on the Fresnel number and the sampling constraint `dx > lam / 2` (Goodman).
+
+    Ported from chromatix (https://github.com/chromatix-team/chromatix).
+
+    Parameters
+    ----------
+    npixels : int
+        The field size in pixels.
+    wavelength : float, meters
+        The wavelength of the field.
+    pixel_scale : float, meters/pixel
+        The spatial sampling interval.
+    z : float, meters
+        The propagation distance.
+
+    Returns
+    -------
+    pad_width : int
+        Number of pixels to pad per side.
+    """
+    D = npixels * pixel_scale
+    Nf = np.maximum((D / 2) ** 2 / (wavelength * np.abs(z)), 1e-10)
+    Q = 2 * np.maximum(1.0, npixels / (4 * Nf))
+    scale = wavelength / (2 * pixel_scale)
+    Q = Q / np.sqrt(np.maximum(1 - scale**2, 1e-10))
+    N = int(np.ceil((Q * npixels) / 2) * 2)
+    return (N - npixels + 1) // 2

@@ -229,9 +229,54 @@ class TestWavefront:
         assert isinstance(out, Wavefront)
         assert out.npixels == 8
 
+    def test_asm_propagation(self):
+        diameter = 40.0
+        z = 100.0
+        wf = Wavefront(wavelength=0.532, npixels=64, diameter=diameter)
+        dx = float(wf.pixel_scale)
+
+        # Standard ASM preserves shape and pixel scale
+        prop_wf = wf.propagate_ASM(z, pad_width=32)
+        assert isinstance(prop_wf, Wavefront)
+        assert prop_wf.npixels == 64
+        assert np.allclose(prop_wf.pixel_scale, dx)
+
+        # Forward + backward round-trip recovers the input field
+        fwd = wf.propagate_ASM(z, pad_width=0, bandlimit=False)
+        bwd = fwd.propagate_ASM(-z, pad_width=0, bandlimit=False)
+        corr = np.abs(np.sum(wf.phasor * np.conj(bwd.phasor))) / (
+            np.linalg.norm(wf.phasor) * np.linalg.norm(bwd.phasor)
+        )
+        assert float(corr) > 0.99
+
+        # CZT zoom via output_dx and via CoordSpec
+        zoom_wf = wf.propagate_ASM(z, pad_width=32, output_dx=dx / 4, use_czt=True)
+        assert zoom_wf.npixels == 64
+        assert np.allclose(zoom_wf.pixel_scale, dx / 4, atol=1e-6)
+
+        spec_wf = wf.propagate_ASM(
+            z, pad_width=32, spec_out=CoordSpec(n=32, d=dx / 2, c=1.0)
+        )
+        assert spec_wf.npixels == 32
+        assert np.allclose(spec_wf.pixel_scale, dx / 2, atol=1e-6)
+        assert np.allclose(spec_wf.center, 1.0)
+
+        with pytest.raises(ValueError, match="spec_out"):
+            wf.propagate_ASM(z, output_dx=dx / 2, spec_out=CoordSpec(n=32, d=dx / 2))
+
+        # CZT shift moves the output plane
+        unshifted = wf.propagate_ASM(
+            z, pad_width=32, output_dx=dx, shift_yx=np.zeros(2)
+        )
+        shifted = wf.propagate_ASM(
+            z,
+            pad_width=32,
+            output_dx=dx,
+            shift_yx=np.array([0.0, diameter / 4]),
+        )
+        assert not np.allclose(unshifted.amplitude, shifted.amplitude)
+
     def test_fresnel_propagation_not_implemented(self, wavefront):
-        with pytest.raises(NotImplementedError):
-            wavefront.propagate_ASM()
         with pytest.raises(NotImplementedError):
             wavefront.propagate_fresnel()
         with pytest.raises(NotImplementedError):
