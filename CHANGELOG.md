@@ -26,6 +26,8 @@
 ### 🐛 Bug Fixes
 - Wavefront and PSF interpolation now share the established interpolation utility
   while preserving their distinct complex and real-valued data requirements.
+- Coordinate grids from `nd_coords` and `pixel_coords` are now exactly symmetric in
+  float32, and `cart2polar` has finite gradients at the origin.
 
 ## V0.15.1
 

@@ -181,7 +181,12 @@ def cart2polar(coordinates: Array) -> Array:
         coordinates.
     """
     x, y = coordinates
-    return np.array([np.hypot(x, y), np.arctan2(y, x)])
+    # hypot and arctan2 have NaN gradients at (0, 0), the centre of an odd-sized grid
+    origin = (x == 0) & (y == 0)
+    x = np.where(origin, 1.0, x)
+    r = np.where(origin, 0.0, np.hypot(x, y))
+    phi = np.where(origin, 0.0, np.arctan2(y, x))
+    return np.array([r, phi])
 
 
 def polar2cart(coordinates: Array) -> Array:
@@ -327,9 +332,7 @@ def nd_coords(
         npixels *= ndim
 
     def pixel_fn(n, offset, scale):
-        start = -(n - 1) / 2 * scale - offset
-        end = (n - 1) / 2 * scale - offset
-        return np.linspace(start, end, n)
+        return (np.arange(n) - (n - 1) / 2) * scale - offset
 
     # Generate the linear edges of each axes
     lin_pixels = jtu.map(pixel_fn, npixels, offsets, pixel_scales)
