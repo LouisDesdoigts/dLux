@@ -1,5 +1,5 @@
 import pytest
-from jax import numpy as np, config
+from jax import numpy as np, config, jacobian
 
 config.update("jax_debug_nans", True)
 
@@ -128,6 +128,11 @@ class TestCart2Polar:
         actual = coordinates_utils.cart2polar(coordinates)
         assert np.allclose(actual, expected, rtol=RTOL, atol=ATOL)
 
+    def test_origin_gradient(self):
+        """Gradients are finite at the origin, which odd-sized grids contain."""
+        actual = jacobian(coordinates_utils.cart2polar)(np.zeros(2))
+        assert np.all(np.isfinite(actual))
+
 
 # ============================================================================
 # Tests for polar2cart
@@ -226,3 +231,10 @@ class TestNDCoords:
         """Scalar npixels expands when other parameters imply higher dimensionality."""
         result = coordinates_utils.nd_coords(10, pixel_scales=(1.0, 2.0))
         assert result.shape == (2, 10, 10)
+
+    @pytest.mark.parametrize("npixels", [80, 240, 241, 720])
+    def test_float32_symmetry(self, npixels):
+        """An axis with no offset is exactly antisymmetric in float32."""
+        axis = coordinates_utils.nd_coords(npixels, np.float32(1.0))
+        assert axis.dtype == np.float32
+        assert np.array_equal(axis, -axis[::-1])
